@@ -4091,10 +4091,10 @@ const LAWS = {
     { id:'prestigeDriven', name:'Prestige-Driven', desc:'Matches are brokered for House advantage.', likes:['merchants'], hates:['commons'] }
   ],
   immigration: [
-    { id:'openSettlement', name:'Open Settlement', desc:'Anyone who arrives is welcome.', likes:['commons','reformists'], hates:['hawks'] },
-    { id:'selectiveAdmission', name:'Selective Admission', desc:'Arrivals are vetted case by case.', likes:['traditionalists'], hates:[] },
-    { id:'skillsFirst', name:'Skills-First', desc:'Priority goes to whoever\'s useful.', likes:['merchants'], hates:['commons'] },
-    { id:'closedBorder', name:'Closed Border', desc:'No new arrivals are accepted.', likes:['hawks'], hates:['reformists','commons'] }
+    { id:'openSettlement', name:'Open Settlement', desc:'Anyone who arrives is welcome. Arrivals come at the usual pace.', likes:['commons','reformists'], hates:['hawks'] },
+    { id:'selectiveAdmission', name:'Selective Admission', desc:'Arrivals are vetted case by case — about half as many come.', likes:['traditionalists'], hates:[] },
+    { id:'skillsFirst', name:'Skills-First', desc:'Priority goes to whoever\'s useful — fewer come, and no dependents or wounded.', likes:['merchants'], hates:['commons'] },
+    { id:'closedBorder', name:'Closed Border', desc:'No new arrivals are accepted. None will come while this stands.', likes:['hawks'], hates:['reformists','commons'] }
   ],
   // --- the remaining nine domains: named by the plan, not detailed —
   // this build's own stances, flagged in the section comment above ---
@@ -4403,6 +4403,16 @@ const ALL_CROP_IDS = Object.keys(CROPS);
    CROPS) so a later phase can add to it without touching the catalog. */
 const unlockedCropIds = new Set(ALL_CROP_IDS.filter(id => CROPS[id].starter));
 function isCropUnlocked(id){ return unlockedCropIds.has(id); }
+// [Phase 16 bugfix] unlockedCropIds was only ever added to — never saved,
+// never reset. Crops learned from arrival events (Phase 10) and
+// expedition rewards (Phase 14) vanished on reload, and, because this
+// is a module-level const that New Game never touched, crops from a
+// previous game in the same page session leaked into the next one.
+// A fresh settlement knows only the starter crops.
+function resetCropKnowledge(){
+  unlockedCropIds.clear();
+  for(const id of ALL_CROP_IDS) if(CROPS[id].starter) unlockedCropIds.add(id);
+}
 
 // Skill is 0..30. Yield scales 0.6x -> 1.5x — original's own formula.
 function expectedYield(crop, farmerSkill){
@@ -5895,6 +5905,7 @@ function renderLawsPanel(){
           </select>
           <button class="mini-btn law-enact-btn" data-domain="${domainId}">Enact</button>
         </div>
+        <div class="minister-meta law-preview" data-domain="${domainId}"></div>
       </div>
     `;
   }).join('');
@@ -5905,6 +5916,20 @@ function renderLawsPanel(){
     </div>
     ${domainsHtml}
   `;
+  // [Phase 16] the dropdown only lists names, and a law's description
+  // used to appear only AFTER it was enacted — so a player chose blind.
+  // That matters more now that the Immigration laws have a real effect,
+  // and the faction reaction (who it pleases/angers) is part of the
+  // choice either way. Preview the highlighted option live.
+  menu.querySelectorAll('.law-select').forEach(sel => {
+    sel.addEventListener('change', () => {
+      const law = (LAWS[sel.dataset.domain]||[]).find(l => l.id === sel.value);
+      const prev = menu.querySelector(`.law-preview[data-domain="${sel.dataset.domain}"]`);
+      if(prev) prev.textContent = law
+        ? `${law.desc} Pleases: ${(law.likes||[]).join(', ') || 'no one in particular'}. Angers: ${(law.hates||[]).join(', ') || 'no one in particular'}.`
+        : '';
+    });
+  });
   menu.querySelectorAll('.law-enact-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const domainId = btn.dataset.domain;
@@ -7202,9 +7227,17 @@ function pickTraits(count){
     if(out.some(t => (t.opposites||[]).includes(candidate.id) || (candidate.opposites||[]).includes(t.id))) continue;
     out.push(candidate);
   }
+  // [Phase 16 robustness] this fallback used to retry a random pick until
+  // it happened to be compatible — unbounded, so it would spin forever if
+  // the RNG ever sat in a pocket that kept picking an already-chosen or
+  // opposed trait. Never observed with the real RNG, but found by a test
+  // that rigged it. Filtering to the compatible set first guarantees
+  // termination (and the same result distribution for any real RNG).
   while(out.length < 2){
-    const c = pick(TRAITS_BY_TIER.positive);
-    if(!out.includes(c) && !out.some(t => (t.opposites||[]).includes(c.id))) out.push(c);
+    const compatible = TRAITS_BY_TIER.positive.filter(c =>
+      !out.includes(c) && !out.some(t => (t.opposites||[]).includes(c.id) || (c.opposites||[]).includes(t.id)));
+    if(!compatible.length) break;
+    out.push(pick(compatible));
   }
   return out;
 }
@@ -7660,6 +7693,7 @@ foundBtn.addEventListener('click', () => {
   // anything yet, regardless of what an earlier game in this session
   // unlocked.
   unlockedTech.clear();
+  resetCropKnowledge(); // [Phase 16] same reasoning — only starter crops are known at founding
   // [Phase 14] same reasoning — no expedition history carries over
   // into a fresh founding.
   expeditions.length = 0;
@@ -7799,6 +7833,8 @@ document.getElementById('backToMenuBtn').addEventListener('click', async () => {
   ['assignModal','giftModal','arrivalModal','clockpanel']
     .forEach(id => document.getElementById(id).setAttribute('hidden',''));
   founded = false;
+  selectedSurvivor = null;
+  renderSurvivorBar(); // clears the stale roster immediately, not on the next 500ms tick
   mainMenuScreen.removeAttribute('hidden');
   refreshContinueMeta();
 });
@@ -9556,7 +9592,13 @@ function resolveExpedition(exp){
     if(pensWithRoom.length){
       const pen = pensWithRoom[Math.floor(survivorRng()*pensWithRoom.length)];
       const def = BUILDING_TYPES[pen.type];
-      animals.push(createAnimal(def.species, pen.id, fam ? fam.id : null, exp.leaderId));
+      // [Phase 16 bugfix] pen.animalIds is the authoritative pen roster
+      // (the livestock panel and every caretaker lookup read it); this
+      // used to push only into `animals`, so the reward animal sat
+      // outside its own pen's roster until the next reload rebuilt it.
+      const rewardAnimal = createAnimal(def.species, pen.id, fam ? fam.id : null, exp.leaderId);
+      animals.push(rewardAnimal);
+      pen.animalIds.push(rewardAnimal.id);
       rewardLines.push(`Brought back a ${ANIMAL_SPECIES[def.species].name.toLowerCase()} for the ${def.name.toLowerCase()}.`);
     }
   }
@@ -10235,7 +10277,24 @@ const EVENT_DEFINITIONS = [
   // [Requested tuning] weight 4 -> 5 ("raise it a little"): moves
   // arrival's share of the weighted pool from 4/13 (~31%) to 5/14
   // (~36%) — a modest nudge, not a rebalance, per the request.
-  { id:'arrival', weight:5, minDay:2, run: runArrivalEvent }
+  // [Phase 16] content breadth: seven new events (definitions and
+  // behavior below, after runScavengingEvent). Adding 13 points of
+  // non-arrival weight would have quietly cut arrivals' share of the
+  // pool from ~36% to ~19% — a pacing change nobody asked for — so
+  // arrival's weight is raised to hold its share at ~35%. (Originally
+  // 5 -> 12 against 13 added points; quarrel and rumors were then cut
+  // to weight 1 each — see EVENT_DECISION_CAPITAL_COST — so it is now
+  // 11 against 11 added points: 11/31 = 35.5% vs the old 5/14 = 35.7%.)
+  // Net effect: the same overall cadence and
+  // arrival rate, spread across 12 event types instead of 5.
+  { id:'severeStorm', weight:2, minDay:10, condition: () => time.season==='autumn' || time.season==='winter', run: runSevereStormEvent },
+  { id:'wanderingTrader', weight:2, minDay:6, condition: () => (resources.wood||0)>=TRADER_OFFER.give.wood && (resources.stone||0)>=TRADER_OFFER.give.stone, run: runWanderingTraderEvent },
+  { id:'wildGarden', weight:1, minDay:12, condition: () => lockedCropIds().length>0, run: runWildGardenEvent },
+  { id:'strayLivestock', weight:2, minDay:10, condition: () => penWithRoom().length>0, run: runStrayLivestockEvent },
+  { id:'quarrel', weight:1, minDay:8, condition: () => livingAdultsNotFounder().length>=2, run: runQuarrelEvent },
+  { id:'rumors', weight:1, minDay:15, condition: () => families.length>=3, run: runRumorEvent },
+  { id:'raiderDemand', weight:2, minDay:20, condition: () => realThreatUnlocked(), run: runRaiderDemandEvent },
+  { id:'arrival', weight:11, minDay:2, condition: () => immigrationRate() > 0, run: runArrivalEvent }
 ];
 // [Requested feature] a hard ceiling so a real player can't just get
 // unlucky into a long dry spell: tracked separately from lastEventDay
@@ -10247,17 +10306,41 @@ const EVENT_DEFINITIONS = [
 // one real player's actual save hit 1 in 24+ — rare, not impossible,
 // and exactly the kind of unlucky tail this exists to cut off.
 const ARRIVAL_GUARANTEE_DAYS = 15;
+
+/* [Phase 16] The Immigration law, made to mean what it says. Until now
+   NO law had any mechanical effect (Phase 12.5 deliberately made laws
+   shift faction sentiment only, with nothing downstream reading them),
+   which left "Closed Border — No new arrivals are accepted" promising
+   something the game didn't do — while the Phase 16 pacing sim measured
+   arrivals as the only thing driving population from 3 to ~190 in nine
+   years, with every arrival founding its own House. This is the first
+   law with a real effect, scoped to the one domain whose own text
+   already claims it. It is a player-controlled pacing lever rather than
+   a global throttle on purpose: the guaranteed-arrival floor above was a
+   requested feature, and with no law enacted (or Open Settlement)
+   behavior is exactly what it was. Laws only unlock at
+   LAW_HOUSE_THRESHOLD Houses, so the early-game cadence is untouched.
+   Every multiplier is this build's own flagged number. Easy to revert:
+   delete immigrationRate() and its three call sites. */
+const IMMIGRATION_RATE_BY_LAW = { openSettlement:1, skillsFirst:0.75, selectiveAdmission:0.5, closedBorder:0 };
+const SKILLS_FIRST_EXCLUDED_KINDS = ['parent-child','injured']; // dependents and the wounded
+function immigrationRate(){
+  const id = enactedLaws.immigration;
+  return (id && IMMIGRATION_RATE_BY_LAW[id] !== undefined) ? IMMIGRATION_RATE_BY_LAW[id] : 1;
+}
 let lastArrivalDay = -999;
 
 function updateEventEngine(derived){
   if(!founded) return;
   if(pendingArrival) return; // don't stack a new prompt on an unresolved one
+  if(pendingEventDecision) return; // [Phase 16] same, for the yes/no decision events
   // [Requested feature] the guarantee floor — checked before the normal
   // roll below and bypasses it entirely (both the 35%/day chance and the
   // shared 2-day cooldown) once it's been ARRIVAL_GUARANTEE_DAYS since
   // the last one. Still respects arrival's own minDay (2) via the same
   // eligibility check the weighted pool uses.
-  if(derived.totalDays - lastArrivalDay >= ARRIVAL_GUARANTEE_DAYS && derived.totalDays >= 2){
+  const arrivalRate = immigrationRate(); // [Phase 16] 1 unless an Immigration law says otherwise
+  if(arrivalRate > 0 && derived.totalDays - lastArrivalDay >= ARRIVAL_GUARANTEE_DAYS / arrivalRate && derived.totalDays >= 2){
     runArrivalEvent();
     lastArrivalDay = derived.totalDays;
     lastEventDay = derived.totalDays;
@@ -10267,10 +10350,11 @@ function updateEventEngine(derived){
   if(survivorRng() > EVENT_CHECK_CHANCE_PER_DAY) return;
   const candidates = EVENT_DEFINITIONS.filter(e => derived.totalDays >= e.minDay && (!e.condition || e.condition()));
   if(!candidates.length) return;
-  const totalWeight = candidates.reduce((s,e)=>s+e.weight,0);
+  const weightOf = e => e.id === 'arrival' ? e.weight * arrivalRate : e.weight;
+  const totalWeight = candidates.reduce((s,e)=>s+weightOf(e),0);
   let roll = survivorRng()*totalWeight;
   for(const e of candidates){
-    roll -= e.weight;
+    roll -= weightOf(e);
     if(roll <= 0){
       e.run();
       lastEventDay = derived.totalDays;
@@ -10329,6 +10413,175 @@ function runScavengingEvent(){
 }
 
 /* =========================================================
+   === EVENT CONTENT BREADTH (Phase 16) ===
+   The Phase 16 sweep found the event pool was thin — five types, four
+   of them immediate-effect with no decision at all. Seven more, written
+   to feed systems that already exist rather than invent new ones:
+   a resource sink (storm), a decision with a trade-off (trader), crop
+   knowledge (wild garden — which only matters now that crop knowledge
+   persists), livestock (stray), loyalty/political capital (quarrel,
+   rumors), and the real threat system (raider demand). Yes/no
+   decisions reuse the existing in-page confirmDialog rather than a new
+   modal. Every number below is this rebuild's own tuning — there is no
+   original to port — and flagged for audit.
+   ========================================================= */
+let pendingEventDecision = false; // true while a decision event's dialog is open
+async function withEventDecision(fn){
+  pendingEventDecision = true;
+  try{ await fn(); }
+  catch(err){ console.error('event decision failed', err); }
+  finally{ pendingEventDecision = false; }
+}
+function livingAdultsNotFounder(){
+  return survivors.filter(s => s.health>0 && !s.deceased && !s.onExpedition && !s.isFounder && s.stage==='adult');
+}
+function lockedCropIds(){ return ALL_CROP_IDS.filter(id => !unlockedCropIds.has(id)); }
+function penWithRoom(){
+  return buildings.filter(b => b.isComplete && b.animalIds && b.animalIds.length>0 && b.animalIds.length < b.livestockCapacity);
+}
+function founderFamilyId(){
+  const f = survivors.find(s => s.isFounder);
+  return f ? f.familyId : null;
+}
+// [Phase 16 correction] was 5, with quarrel and rumors at weight 2 each.
+// Measured in a 6-year engaged run: ~16 such decisions answered "yes"
+// = ~80 capital spent, against a regeneration ceiling of 30 (political
+// capital's ONLY source is +5 on an uncontested council vote, at most
+// once a year). That drains to zero and then forces every later
+// decision into its penalty branch. 2 plus weight 1 each is ~1.4
+// decisions/year = ~2.7 capital/year, which the +5/year can carry.
+const EVENT_DECISION_CAPITAL_COST = 2;
+
+/* A resource sink. Scales with the stockpile on purpose: the Phase 16
+   pacing sim saw food pile up to ~9,000 with no pressure on it, and a
+   percentage hit punishes hoarding without hurting a lean ranch. Only
+   the food above a 100 floor is exposed, so a settlement living hand to
+   mouth is never wiped out by weather. */
+function runSevereStormEvent(){
+  const wood = Math.floor((resources.wood||0) * (0.08 + survivorRng()*0.07));
+  const fiber = Math.floor((resources.fiber||0) * (0.08 + survivorRng()*0.07));
+  const food = Math.floor(Math.max(0,(resources.food||0)-100) * (0.10 + survivorRng()*0.06));
+  resources.wood -= wood; resources.fiber -= fiber; resources.food -= food;
+  for(const s of survivors) if(s.health>0 && !s.deceased) s.mood = Math.max(0, s.mood - 3);
+  flashAlert(`A ${time.season} storm batters the ranch — stores take a beating, and spirits with them.`);
+  logChronicle('event', 'A Severe Storm', `-${wood} wood, -${fiber} fiber, -${food} food`);
+}
+
+const TRADER_OFFER = { give:{ wood:20, stone:10 }, get:{ tools:6 } };
+function runWanderingTraderEvent(){
+  return withEventDecision(async () => {
+    const ok = await confirmDialog(`A wandering trader offers ${TRADER_OFFER.get.tools} tools for ${TRADER_OFFER.give.wood} wood and ${TRADER_OFFER.give.stone} stone. Accept?`, 'A Wandering Trader');
+    const canPay = (resources.wood||0)>=TRADER_OFFER.give.wood && (resources.stone||0)>=TRADER_OFFER.give.stone;
+    if(ok && canPay){
+      resources.wood -= TRADER_OFFER.give.wood; resources.stone -= TRADER_OFFER.give.stone;
+      resources.tools = (resources.tools||0) + TRADER_OFFER.get.tools;
+      flashAlert(`You trade for ${TRADER_OFFER.get.tools} tools.`);
+      logChronicle('event', 'A Wandering Trader', `traded ${TRADER_OFFER.give.wood} wood + ${TRADER_OFFER.give.stone} stone for ${TRADER_OFFER.get.tools} tools`);
+    } else {
+      flashAlert('You send the trader on their way.');
+      logChronicle('event', 'A Wandering Trader — declined');
+    }
+  });
+}
+
+function runWildGardenEvent(){
+  const locked = lockedCropIds();
+  if(!locked.length) return;
+  const id = pick(locked);
+  unlockedCropIds.add(id);
+  flashAlert(`Foragers find a wild patch of ${CROPS[id].name} and learn how to cultivate it.`);
+  logChronicle('event', 'A Wild Garden', `learned ${CROPS[id].name}`);
+}
+
+function runStrayLivestockEvent(){
+  const pens = penWithRoom();
+  if(!pens.length) return;
+  const pen = pick(pens);
+  const def = BUILDING_TYPES[pen.type];
+  const first = animals.find(a => a.id === pen.animalIds[0]);
+  const a = createAnimal(def.species, pen.id, first ? first.familyId : null, first ? first.caretakerId : null);
+  animals.push(a);
+  pen.animalIds.push(a.id); // pen.animalIds is the authoritative roster
+  const name = ANIMAL_SPECIES[def.species].name.toLowerCase();
+  flashAlert(`A stray ${name} wanders in and settles into the ${def.name.toLowerCase()}.`);
+  logChronicle('event', 'A Stray Wanders In', `a ${name} joins the ${def.name.toLowerCase()}`);
+}
+
+function runQuarrelEvent(){
+  return withEventDecision(async () => {
+    const adults = livingAdultsNotFounder();
+    if(adults.length < 2) return;
+    const a = pick(adults); let b = pick(adults);
+    for(let i=0; b===a && i<20; i++) b = pick(adults);
+    if(a === b) return;
+    const canAfford = politicalCapital >= EVENT_DECISION_CAPITAL_COST;
+    const ok = await confirmDialog(`${a.name} and ${b.name} are at each other's throats over a petty grievance. Step in and mediate? (${EVENT_DECISION_CAPITAL_COST} political capital${canAfford?'':' — more than you can spare right now'})`, 'A Quarrel');
+    if(ok && canAfford){
+      politicalCapital = Math.max(0, politicalCapital - EVENT_DECISION_CAPITAL_COST);
+      bumpLoyalty(a.id, 3); bumpLoyalty(b.id, 3);
+      bumpReputation('compassionate', 1);
+      flashAlert(`You talk ${a.name} and ${b.name} down. It holds, for now.`);
+      logChronicle('event', 'A Quarrel, Mediated', `${a.name} and ${b.name}`);
+    } else {
+      bumpLoyalty(a.id, -3); bumpLoyalty(b.id, -3);
+      a.mood = Math.max(0, a.mood - 6); b.mood = Math.max(0, b.mood - 6);
+      flashAlert(`${a.name} and ${b.name} fall out, and nobody stops it.`);
+      logChronicle('event', 'A Quarrel, Left to Fester', `${a.name} and ${b.name}`);
+    }
+  });
+}
+
+/* The one event wired to the political layer on purpose: the Phase 16
+   pacing sim found rivals' challenger buildup crawling so slowly that
+   no vote was contested for a decade. Ignoring political trouble now
+   feeds the strongest rival a little, so neglect has a cost. The +2 is
+   deliberately small next to the contest threshold — a nudge, not the
+   retune of CHALLENGER_BUILDUP_RATE that the sim findings call for. */
+const RUMOR_IGNORED_BUILDUP = 2;
+function runRumorEvent(){
+  return withEventDecision(async () => {
+    const canAfford = politicalCapital >= EVENT_DECISION_CAPITAL_COST;
+    const ok = await confirmDialog(`Whispers are spreading that the leadership has lost touch with the ranch. Address it openly? (${EVENT_DECISION_CAPITAL_COST} political capital${canAfford?'':' — more than you can spare right now'})`, 'Whispers');
+    if(ok && canAfford){
+      politicalCapital = Math.max(0, politicalCapital - EVENT_DECISION_CAPITAL_COST);
+      factionSentiment.commons = Math.min(100, factionSentiment.commons + 4);
+      bumpReputation('honest', 2);
+      flashAlert('You speak plainly to the ranch, and the whispers die down.');
+      logChronicle('event', 'Whispers, Answered');
+    } else {
+      factionSentiment.commons = Math.max(0, factionSentiment.commons - 4);
+      const fid = founderFamilyId();
+      const rival = families.filter(f => f.id !== fid).sort((x,y) => (y.challengerBuildup||0) - (x.challengerBuildup||0))[0];
+      if(rival) rival.challengerBuildup = (rival.challengerBuildup||0) + RUMOR_IGNORED_BUILDUP;
+      flashAlert('The whispers grow, and someone is listening.');
+      logChronicle('event', 'Whispers, Ignored', rival ? `${rival.name} gains ground` : '');
+    }
+  });
+}
+
+/* Gives the real threat system (which only unlocks at 12 Houses) a
+   second way to arrive besides the timer: a choice between a known cost
+   and an unknown fight. Refusing triggers a genuine incursion, resolved
+   by the same defense-vs-threat math as any other. */
+const RAIDER_TRIBUTE = { food:20, wood:10 };
+function runRaiderDemandEvent(){
+  return withEventDecision(async () => {
+    const canPay = (resources.food||0)>=RAIDER_TRIBUTE.food && (resources.wood||0)>=RAIDER_TRIBUTE.wood;
+    const ok = await confirmDialog(`An armed band gathers at the fence and demands tribute: ${RAIDER_TRIBUTE.food} food and ${RAIDER_TRIBUTE.wood} wood — or they'll take it by force. Pay?${canPay?'':" (You can't cover it.)"}`, 'Raiders at the Fence');
+    if(ok && canPay){
+      resources.food -= RAIDER_TRIBUTE.food; resources.wood -= RAIDER_TRIBUTE.wood;
+      flashAlert('You pay. The band melts back into the treeline.');
+      logChronicle('event', 'Raiders Paid Off', `-${RAIDER_TRIBUTE.food} food, -${RAIDER_TRIBUTE.wood} wood`);
+    } else {
+      bumpReputation('ruthless', 2);
+      flashAlert('You refuse. The band attacks.');
+      logChronicle('event', 'Raiders Refused', 'the band attacks');
+      triggerIncursion(false);
+    }
+  });
+}
+
+/* =========================================================
    === ARRIVALS (Phase 10) ===
    Seven ArrivalKind types, exact to the original's union. Member counts
    and gift amounts below are NOT ported — the plan text describes the
@@ -10358,7 +10611,8 @@ let arrivalsRejected = 0; // [Phase 12b] both now feed the Compassionate/Ruthles
 let pendingArrival = null;
 
 function runArrivalEvent(){
-  const kindId = ARRIVAL_KIND_IDS[Math.floor(survivorRng()*ARRIVAL_KIND_IDS.length)];
+  const kindPool = enactedLaws.immigration === 'skillsFirst' ? ARRIVAL_KIND_IDS.filter(k => !SKILLS_FIRST_EXCLUDED_KINDS.includes(k)) : ARRIVAL_KIND_IDS;
+  const kindId = kindPool[Math.floor(survivorRng()*kindPool.length)];
   const kind = ARRIVAL_KINDS[kindId];
   const memberCount = kind.minMembers + Math.floor(survivorRng()*(kind.maxMembers-kind.minMembers+1));
 
@@ -11602,6 +11856,14 @@ requestAnimationFrame(render);
    ========================================================= */
 function renderSurvivorBar(){
   const bar = document.getElementById('survivorbar');
+  // [Phase 16 bugfix] Back to Menu sets founded=false but leaves the old
+  // game's survivors in memory, and this bar (also re-rendered on a 500ms
+  // interval) kept drawing them — floating over the main menu and, worse,
+  // over the NEXT game's Founding Charter (z-index 60 vs the charter's
+  // 50), where it could even swallow clicks on the charter's own
+  // buttons. Before a settlement exists there is no roster to show,
+  // which is exactly the fresh-page state (an empty bar).
+  if(!founded){ bar.innerHTML = ''; return; }
   // [Phase 13] the deceased stay in the survivors array (see
   // killSurvivor()'s own comment on why) but don't belong in a
   // clickable living roster.
@@ -11771,6 +12033,10 @@ function buildSaveState(){
     // Same "module-level, not gameState" reasoning as wornPaths just
     // above. [Phase 13c]
     unlockedTech: Array.from(unlockedTech),
+    // SCHEMA v15: crop knowledge (starters are implied, but saved in full
+    // so a future change to which crops are "starter" can't silently
+    // un-know something a settlement already learned). [Phase 16]
+    unlockedCropIds: Array.from(unlockedCropIds),
     buildings: buildings.map(b => ({
       id: b.id, type: b.type, tx: b.tx, ty: b.ty,
       isComplete: b.isComplete, workRequired: b.workRequired, workDone: b.workDone,
@@ -12093,6 +12359,11 @@ async function performLoad(slotId = 'slot1'){
     // that was never actually earned. [Phase 13c]
     unlockedTech.clear();
     if(state.unlockedTech) for(const id of state.unlockedTech) unlockedTech.add(id);
+    // SCHEMA v15: pre-Phase-16 saves have no unlockedCropIds — they fall
+    // back to starter crops only (what they'd effectively had after any
+    // reload anyway). Ignores ids that no longer exist in CROPS. [Phase 16]
+    resetCropKnowledge();
+    if(state.unlockedCropIds) for(const id of state.unlockedCropIds) if(CROPS[id]) unlockedCropIds.add(id);
     // SCHEMA v14: pre-Phase-14 saves have no expeditions field — fall
     // back to none in flight, same "nothing fabricated" reasoning as
     // wornPaths/unlockedTech just above. [Phase 14]
